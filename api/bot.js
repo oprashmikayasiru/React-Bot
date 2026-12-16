@@ -1,22 +1,45 @@
 import { Redis } from '@upstash/redis';
 
-const redis = Redis.fromEnv();
+// ==========================================
+// QUICK CONFIG (Change settings easily here)
+// ==========================================
+const CONFIG = {
+  // Reaction spread window in minutes (default: 30 minutes)
+  WINDOW_MINUTES: 60,
 
-// 18+ Channel Weighted Emojis (Default Telegram Reactions)
-const ADULT_EMOJIS = [
-  { emoji: '❤️', weight: 32 },
-  { emoji: '🔥', weight: 32 },
-  { emoji: '🤤', weight: 14 },
-  { emoji: '😍', weight: 10 },
-  { emoji: '😈', weight: 6 },
-  { emoji: '💋', weight: 3 },
-  { emoji: '👍', weight: 3 }
-];
+  // Minimum ratio of active bots that react per post (0.65 = 65%)
+  MIN_BOT_RATIO: 0.65,
+
+  // Chance to follow already-used emojis on the post (0.6 = 60%)
+  SNOWBALL_CHANCE: 0.6,
+
+  // Auto-cleanup TTL for queued posts in seconds (7200 = 2 hours)
+  TTL_SECONDS: 7200,
+
+  // Vercel serverless 10s limit safety budget in ms
+  TIME_BUDGET_MS: 7500,
+
+  // Max due posts inspected per cron run
+  CRON_BATCH_LIMIT: 15,
+
+  // Default 18+ channel emojis and weights (add/remove/adjust freely)
+  EMOJIS: [
+    { emoji: '❤️', weight: 32 },
+    { emoji: '🔥', weight: 32 },
+    { emoji: '🤤', weight: 14 },
+    { emoji: '😍', weight: 10 },
+    { emoji: '😘', weight: 6 },
+    { emoji: '🥰', weight: 3 },
+    { emoji: '👍', weight: 3 }
+  ]
+};
+// ==========================================
+
+const redis = Redis.fromEnv();
 
 const QUEUE_KEY = 'reactor:queue';
 const STATE_KEY = 'reactor:enabled';
 const PANEL_KEY = 'reactor:panel_msg_id';
-const TTL_SECONDS = 7200; // 2 hours auto-cleanup
 
 function getBotTokens() {
   const raw = process.env.BOT_TOKENS || '';
@@ -36,19 +59,24 @@ function getTodayKey() {
 }
 
 function pickWeightedEmoji(currentCounts = {}) {
+  const emojis = CONFIG.EMOJIS && CONFIG.EMOJIS.length > 0
+    ? CONFIG.EMOJIS
+    : [{ emoji: '❤️', weight: 1 }];
+
   const entries = Object.entries(currentCounts);
-  // Snowball effect: 60% chance to follow existing crowd momentum if reactions already exist
-  if (entries.length > 0 && Math.random() < 0.6) {
+  if (entries.length > 0 && Math.random() < CONFIG.SNOWBALL_CHANCE) {
     entries.sort((a, b) => b[1] - a[1]);
     return entries[0][0];
   }
-  const totalWeight = ADULT_EMOJIS.reduce((sum, item) => sum + item.weight, 0);
+
+  const totalWeight = emojis.reduce((sum, item) => sum + Math.max(1, Number(item.weight || 1)), 0);
   let r = Math.random() * totalWeight;
-  for (const item of ADULT_EMOJIS) {
-    if (r < item.weight) return item.emoji;
-    r -= item.weight;
+  for (const item of emojis) {
+    const w = Math.max(1, Number(item.weight || 1));
+    if (r < w) return item.emoji;
+    r -= w;
   }
-  return ADULT_EMOJIS[0].emoji;
+  return emojis[0].emoji;
 }
 
 function shuffleArray(arr) {
@@ -60,14 +88,13 @@ function shuffleArray(arr) {
   return copy;
 }
 
-// Natural 30-minute engagement curve (front-loaded, tapering off)
 function generateNaturalDelays(count) {
   const delays = [];
+  const windowMs = Math.max(1, Number(CONFIG.WINDOW_MINUTES || 30)) * 60 * 1000;
   for (let i = 0; i < count; i++) {
-    // Power curve: clusters early (0-8 mins), spreads out up to 30 mins
     const u = Math.random();
     const curve = Math.pow(u, 1.75);
-    const delayMs = Math.floor(curve * 30 * 60 * 1000) + Math.floor(Math.random() * 15000);
+    const delayMs = Math.floor(curve * windowMs) + Math.floor(Math.random() * 15000);
     delays.push(delayMs);
   }
   return delays.sort((a, b) => a - b);
@@ -89,16 +116,15 @@ async function tgApi(token, method, body) {
 async function schedulePostReactions(chatId, messageId, botTokens, isOldPost = false) {
   const postKey = `reactor:post:${chatId}:${messageId}`;
 
-  // Duplicate / Dual-Master Lock (atomic SET NX)
   const locked = await redis.set(`reactor:lock:${chatId}:${messageId}`, '1', { nx: true, ex: 120 });
   if (!locked && !isOldPost) return { queued: false, reason: 'duplicate' };
 
   const exists = await redis.exists(postKey);
   if (exists) return { queued: false, reason: 'already_queued' };
 
-  // Natural Engagement Curve: between 65% and 100% of available bots react
   const totalBots = botTokens.length;
-  const minBots = Math.max(1, Math.ceil(totalBots * 0.65));
+  const ratio = Math.min(1, Math.max(0.1, Number(CONFIG.MIN_BOT_RATIO || 0.65)));
+  const minBots = Math.max(1, Math.ceil(totalBots * ratio));
   const targetCount = totalBots <= 3
     ? totalBots
     : Math.floor(Math.random() * (totalBots - minBots + 1)) + minBots;
@@ -108,7 +134,6 @@ async function schedulePostReactions(chatId, messageId, botTokens, isOldPost = f
   const now = Date.now();
   const counts = {};
 
-  // Immediate first reaction (1-2 seconds) so post is never empty
   const firstToken = selectedBots[0];
   const firstEmoji = pickWeightedEmoji(counts);
   counts[firstEmoji] = (counts[firstEmoji] || 0) + 1;
@@ -130,7 +155,6 @@ async function schedulePostReactions(chatId, messageId, botTokens, isOldPost = f
     await redis.expire(todayKey, 172800);
   }
 
-  // Remaining bots grouped into a single post state object (saves Upstash commands)
   const remaining = [];
   for (let i = 1; i < selectedBots.length; i++) {
     const emoji = pickWeightedEmoji(counts);
@@ -148,7 +172,7 @@ async function schedulePostReactions(chatId, messageId, botTokens, isOldPost = f
       messageId,
       tasks: remaining
     };
-    await redis.set(postKey, JSON.stringify(postState), { ex: TTL_SECONDS });
+    await redis.set(postKey, JSON.stringify(postState), { ex: CONFIG.TTL_SECONDS });
     await redis.zadd(QUEUE_KEY, { score: remaining[0].dueAt, member: postKey });
   }
 
@@ -202,7 +226,6 @@ async function renderControlPanel(masterToken, adminId, banner = '', forceNew = 
     }
   }
 
-  // Delete old panel if forcing new
   if (savedMsgId) {
     await tgApi(masterToken, 'deleteMessage', {
       chat_id: adminId,
@@ -222,12 +245,10 @@ async function renderControlPanel(masterToken, adminId, banner = '', forceNew = 
 
 function parseTelegramLink(text) {
   if (!text) return null;
-  // Private channel link: https://t.me/c/1234567890/123
   const privateMatch = text.match(/t\.me\/c\/(\d+)\/(\d+)/);
   if (privateMatch) {
     return { chatId: Number(`-100${privateMatch[1]}`), messageId: Number(privateMatch[2]) };
   }
-  // Public channel link: https://t.me/channelname/123
   const publicMatch = text.match(/t\.me\/([a-zA-Z0-9_]{5,})\/(\d+)/);
   if (publicMatch) {
     return { chatId: `@${publicMatch[1]}`, messageId: Number(publicMatch[2]) };
@@ -237,8 +258,6 @@ function parseTelegramLink(text) {
 
 export default async function handler(req, res) {
   const startTime = Date.now();
-  const TIME_BUDGET_MS = 7500; // Hard stop at 7.5s for 10s Vercel limit
-
   const botTokens = getBotTokens();
   const adminId = getAdminId();
   const masterToken = botTokens[0];
@@ -247,7 +266,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: 'Missing BOT_TOKENS' });
   }
 
-  // 1. CRON JOB / QUEUE PROCESSOR (GET)
   if (req.method === 'GET') {
     const enabledRaw = await redis.get(STATE_KEY);
     const isEnabled = enabledRaw === null ? true : String(enabledRaw) !== 'false';
@@ -256,14 +274,17 @@ export default async function handler(req, res) {
     }
 
     const now = Date.now();
-    // Fetch up to 15 due posts
-    const duePostKeys = await redis.zrange(QUEUE_KEY, 0, now, { byScore: true, offset: 0, count: 15 });
+    const duePostKeys = await redis.zrange(QUEUE_KEY, 0, now, {
+      byScore: true,
+      offset: 0,
+      count: CONFIG.CRON_BATCH_LIMIT
+    });
 
     let processedReacts = 0;
     const todayKey = getTodayKey();
 
     for (const postKey of duePostKeys) {
-      if (Date.now() - startTime > TIME_BUDGET_MS) break;
+      if (Date.now() - startTime > CONFIG.TIME_BUDGET_MS) break;
 
       const rawState = await redis.get(postKey);
       if (!rawState) {
@@ -286,8 +307,7 @@ export default async function handler(req, res) {
       let postDeleted = false;
 
       for (let i = 0; i < dueTasks.length; i++) {
-        if (Date.now() - startTime > TIME_BUDGET_MS) {
-          // Put remaining dueTasks back into futureTasks for next cron rollover
+        if (Date.now() - startTime > CONFIG.TIME_BUDGET_MS) {
           futureTasks.unshift(...dueTasks.slice(i));
           break;
         }
@@ -308,7 +328,6 @@ export default async function handler(req, res) {
           processedReacts++;
         }
 
-        // Irregular human-like mini-pacing (250ms - 650ms)
         await new Promise(r => setTimeout(r, Math.floor(Math.random() * 400) + 250));
       }
 
@@ -317,7 +336,7 @@ export default async function handler(req, res) {
         await redis.zrem(QUEUE_KEY, postKey);
       } else {
         state.tasks = futureTasks;
-        await redis.set(postKey, JSON.stringify(state), { ex: TTL_SECONDS });
+        await redis.set(postKey, JSON.stringify(state), { ex: CONFIG.TTL_SECONDS });
         await redis.zadd(QUEUE_KEY, { score: futureTasks[0].dueAt, member: postKey });
       }
     }
@@ -334,11 +353,9 @@ export default async function handler(req, res) {
     });
   }
 
-  // 2. TELEGRAM WEBHOOK (POST)
   if (req.method === 'POST') {
     const update = req.body || {};
 
-    // A. New Channel Post (Live or Scheduled)
     if (update.channel_post) {
       const enabledRaw = await redis.get(STATE_KEY);
       const isEnabled = enabledRaw === null ? true : String(enabledRaw) !== 'false';
@@ -350,7 +367,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // B. Admin Inline Button Clicks
     if (update.callback_query) {
       const cb = update.callback_query;
       const fromId = String(cb.from?.id || '');
@@ -372,7 +388,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // C. Admin Private Chat Commands (/settings, Forwarded Post, or Post Link)
     if (update.message && update.message.chat?.type === 'private') {
       const msg = update.message;
       const fromId = String(msg.from?.id || '');
@@ -380,7 +395,6 @@ export default async function handler(req, res) {
         return res.status(200).json({ ok: true });
       }
 
-      // Always delete admin's incoming message to keep chat 100% clean
       await tgApi(masterToken, 'deleteMessage', {
         chat_id: adminId,
         message_id: msg.message_id
@@ -393,7 +407,6 @@ export default async function handler(req, res) {
         return res.status(200).json({ ok: true });
       }
 
-      // Check Forwarded Channel Post
       let target = null;
       if (msg.forward_origin && msg.forward_origin.type === 'channel') {
         target = {
